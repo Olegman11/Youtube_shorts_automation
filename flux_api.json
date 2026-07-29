@@ -1,0 +1,128 @@
+{
+  "9": {
+    "inputs": {
+      "filename_prefix": "Flux.1_Dev",
+      "images": [
+        "56:53",
+        0
+      ]
+    },
+    "class_type": "SaveImage",
+    "_meta": {
+      "title": "Save Image"
+    }
+  },
+  "56:47": {
+    "inputs": {
+      "vae_name": "ae.safetensors"
+    },
+    "class_type": "VAELoader",
+    "_meta": {
+      "title": "Load VAE"
+    }
+  },
+  "56:48": {
+    "inputs": {
+      "unet_name": "flux1-dev-fp8.safetensors",
+      "weight_dtype": "default"
+    },
+    "class_type": "UNETLoader",
+    "_meta": {
+      "title": "Load Diffusion Model"
+    }
+  },
+  "56:49": {
+    "inputs": {
+      "clip_name1": "clip_l.safetensors",
+      "clip_name2": "t5xxl_fp8_e4m3fn.safetensors",
+      "type": "flux",
+      "device": "default"
+    },
+    "class_type": "DualCLIPLoader",
+    "_meta": {
+      "title": "DualCLIPLoader"
+    }
+  },
+  "56:50": {
+    "inputs": {
+      "width": 1280,
+      "height": 720,
+      "batch_size": 1
+    },
+    "class_type": "EmptySD3LatentImage",
+    "_meta": {
+      "title": "EmptySD3LatentImage"
+    }
+  },
+  "56:51": {
+    "inputs": {
+      "text": "Ultra realistic cinematic fantasy artwork, two beautiful female shamans performing an ancient ritual in a mystical Nordic forest at sunrise, one playing a large frame drum, the other playing an overtone flute, subtle throat singing atmosphere, acoustic guitar resting on a moss-covered rock, magical ambient energy flowing through the air, ancient standing stones engraved with glowing runes, soft golden sunlight filtering through tall pine trees, volumetric fog, wildflowers, moss, birds, ethereal particles, earthy colors, tribal clothing made of linen, leather and fur, tasteful natural beauty, long braided hair, intricate face paint, photorealistic, HDR, ultra detailed skin, realistic hands, realistic instruments, shallow depth of field, 85mm lens, masterpiece, cinematic composition, warm color grading, YouTube thumbnail, high contrast, highly clickable, epic ethno ambient aesthetic, no text, no watermark.\n\n\n16:9 aspect ratio, 1280x720\n",
+      "clip": [
+        "56:49",
+        0
+      ]
+    },
+    "class_type": "CLIPTextEncode",
+    "_meta": {
+      "title": "CLIP Text Encode (Prompt)"
+    }
+  },
+  "56:52": {
+    "inputs": {
+      "seed": 582319082159990,
+      "steps": 20,
+      "cfg": 1,
+      "sampler_name": "euler",
+      "scheduler": "simple",
+      "denoise": 1,
+      "model": [
+        "56:48",
+        0
+      ],
+      "positive": [
+        "56:51",
+        0
+      ],
+      "negative": [
+        "56:54",
+        0
+      ],
+      "latent_image": [
+        "56:50",
+        0
+      ]
+    },
+    "class_type": "KSampler",
+    "_meta": {
+      "title": "KSampler"
+    }
+  },
+  "56:53": {
+    "inputs": {
+      "samples": [
+        "56:52",
+        0
+      ],
+      "vae": [
+        "56:47",
+        0
+      ]
+    },
+    "class_type": "VAEDecode",
+    "_meta": {
+      "title": "VAE Decode"
+    }
+  },
+  "56:54": {
+    "inputs": {
+      "conditioning": [
+        "56:51",
+        0
+      ]
+    },
+    "class_type": "ConditioningZeroOut",
+    "_meta": {
+      "title": "ConditioningZeroOut"
+    }
+  }
+}
