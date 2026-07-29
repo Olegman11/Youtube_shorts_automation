@@ -1,415 +1,482 @@
 import os
-import sys
 import json
 import time
-import random
 import glob
 import urllib.request
 import urllib.parse
-from PIL import Image, ImageDraw, ImageFont, ImageFilter
-from moviepy.editor import (
-    VideoFileClip,
-    AudioFileClip,
-    CompositeVideoClip,
-    ImageClip,
-    CompositeAudioClip,
-    afx
+import random
+import shutil
+import numpy as np
+import ollama
+from PIL import Image, ImageDraw, ImageFont, ImageSequence
+
+from moviepy import (
+    VideoFileClip, AudioFileClip, ImageClip, CompositeVideoClip, CompositeAudioClip, vfx
+)
+from moviepy.video.io.ImageSequenceClip import ImageSequenceClip
+
+# ==========================================
+#  НАСТРОЙКИ И ПАРАМЕТРЫ
+# ==========================================
+COMFY_HOST = "127.0.0.1:8188"
+HEADER_TEXT = "Аффирмация дня от Инессы"
+EXTERNAL_SAVE_DIR = r"C:\Affirmations"
+
+# Громкость фоновой музыки (0.35 = 35% от оригинала)
+BG_MUSIC_VOLUME = 0.35  
+
+WAN_MOTION_PROMPT = (
+    "peaceful dreamy nature landscape, blooming flowers sways slowly in warm wind, "
+    "colorful butterflies fluttering, golden hour sunlight with soft lens flare, "
+    "cinematic slow motion, photorealistic, 8k"
 )
 
 # ==========================================
-#  НАСТРОЙКИ И ПУТИ
+#  1. ПОИСК ШРИФТА PASSIONS CONFLICT
 # ==========================================
-COMFYUI_SERVER = "127.0.0.1:8188"
-TEMP_DIR = "temp"
-OUTPUT_DIR = "output"
-ASSETS_DIR = "assets"
-FONTS_DIR = os.path.join(ASSETS_DIR, "fonts")
-MUSIC_DIR = os.path.join(ASSETS_DIR, "music")
-
-HEADER_TEXT = "Аффирмация дня"
-DEFAULT_FONT_NAME = "Caveat-Bold.ttf"
-
-os.makedirs(TEMP_DIR, exist_ok=True)
-os.makedirs(OUTPUT_DIR, exist_ok=True)
-
-# ==========================================
-#  РАБОТА С COMFYUI API
-# ==========================================
-def check_comfyui_connection():
-    """Проверка доступности сервера ComfyUI."""
-    try:
-        req = urllib.request.Request(f"http://{COMFYUI_SERVER}/system_stats")
-        with urllib.request.urlopen(req, timeout=5) as response:
-            return response.status == 200
-    except Exception:
-        return False
-
-def queue_prompt(prompt_workflow):
-    """Отправка граф-воркфлоу в очередь ComfyUI."""
-    p = {"prompt": prompt_workflow}
-    data = json.dumps(p).encode('utf-8')
-    req = urllib.request.Request(
-        f"http://{COMFYUI_SERVER}/prompt", 
-        data=data, 
-        headers={'Content-Type': 'application/json'}
+def get_passions_font_path():
+    """Ищет файл шрифта PassionsConflictRUS-Regular в папке assets/fonts/."""
+    candidates = (
+        glob.glob("assets/fonts/*PassionsConflict*.*") +
+        glob.glob("assets/fonts/*Passions*.*") +
+        glob.glob("assets/fonts/*.ttf") +
+        glob.glob("assets/fonts/*.otf")
     )
-    try:
-        with urllib.request.urlopen(req) as response:
-            return json.loads(response.read())
-    except Exception as e:
-        print(f"❌ Ошибка отправки запроса в ComfyUI: {e}")
-        return None
-
-def get_history(prompt_id):
-    """Получение истории и статуса задачи из ComfyUI."""
-    req = urllib.request.Request(f"http://{COMFYUI_SERVER}/history/{prompt_id}")
-    try:
-        with urllib.request.urlopen(req) as response:
-            return json.loads(response.read())
-    except Exception as e:
-        print(f"❌ Ошибка получения истории задачи {prompt_id}: {e}")
-        return {}
-
-def wait_for_completion(prompt_id, timeout=600):
-    """Ожидание завершения генерации с тайм-аутом."""
-    print(f"⏳ Ожидание завершения генерации ComfyUI (ID: {prompt_id})...")
-    start_time = time.time()
-    while time.time() - start_time < timeout:
-        history = get_history(prompt_id)
-        if prompt_id in history:
-            print("✅ Генерация в ComfyUI успешно завершена!")
-            return history[prompt_id]
-        time.sleep(3)
-    raise TimeoutError(f"⏱️ Превышено время ожидания генерации ({timeout} сек).")
-
-def download_file_from_comfy(filename, subfolder, folder_type, save_path):
-    """Скачивание сгенерированного файла из ComfyUI."""
-    params = urllib.parse.urlencode({
-        "filename": filename,
-        "subfolder": subfolder,
-        "type": folder_type
-    })
-    url = f"http://{COMFYUI_SERVER}/view?{params}"
-    urllib.request.urlretrieve(url, save_path)
-    print(f"💾 Загружен файл из ComfyUI: {save_path}")
+    if candidates:
+        selected = candidates[0]
+        print(f"🔤 Используется шрифт: {os.path.basename(selected)}")
+        return selected
+    
+    print("⚠️ Шрифт PassionsConflict не найден в assets/fonts/, используется системный...")
+    sys_fonts = ["C:/Windows/Fonts/arialbd.ttf", "C:/Windows/Fonts/calibrib.ttf"]
+    for sf in sys_fonts:
+        if os.path.exists(sf):
+            return sf
+    return None
 
 # ==========================================
-#  ГЕНЕРАЦИЯ FLUX + WAN I2V
+#  2. АВТО-ПОДГОНКА РАЗМЕРА ШРИФТА И СТРОК
 # ==========================================
-def generate_flux_image(affirmation_text):
-    """Генерация первого кадра через Flux API."""
-    print("🎨 [Шаг 2.1] Генерация фонового изображения через Flux...")
+def split_text_into_lines(text, max_words=3):
+    """Разбивает текст на блоки по 2-3 слова."""
+    words = text.split()
+    return [" ".join(words[i:i + max_words]) for i in range(0, len(words), max_words)]
+
+def get_fitted_font_and_lines(text, font_path, max_width=760, max_font_size=90, min_font_size=32):
+    """
+    Динамически уменьшает размер шрифта PassionsConflict до тех пор, 
+    пока ни одна строка с учетом вензелей не превысит max_width (760px).
+    """
+    lines = split_text_into_lines(text, max_words=3)
+    current_size = max_font_size
+    
+    dummy_img = Image.new('RGBA', (1080, 1920))
+    draw = ImageDraw.Draw(dummy_img)
+
+    while current_size >= min_font_size:
+        try:
+            if font_path and os.path.exists(font_path):
+                font = ImageFont.truetype(font_path, size=current_size)
+            else:
+                font = ImageFont.load_default()
+        except Exception:
+            font = ImageFont.load_default()
+
+        # Проверяем максимальную ширину с учетом размашистых рукописных элементов
+        max_line_w = 0
+        for line in lines:
+            bbox = draw.textbbox((0, 0), line, font=font, stroke_width=3)
+            w = bbox[2] - bbox[0]
+            if w > max_line_w:
+                max_line_w = w
+
+        if max_line_w <= max_width:
+            print(f"📐 Подогнан размер шрифта: {current_size}px (макс. ширина строки: {max_line_w}px)")
+            return font, lines
+
+        current_size -= 2
+
+    return font, lines
+
+def get_header_font(font_path, header_text, max_width=760, initial_size=70):
+    """Подгоняет размер шрифта заголовка."""
+    current_size = initial_size
+    dummy_img = Image.new('RGBA', (1080, 1920))
+    draw = ImageDraw.Draw(dummy_img)
+    
+    while current_size >= 30:
+        try:
+            if font_path and os.path.exists(font_path):
+                font = ImageFont.truetype(font_path, size=current_size)
+            else:
+                font = ImageFont.load_default()
+        except Exception:
+            font = ImageFont.load_default()
+
+        bbox = draw.textbbox((0, 0), header_text, font=font, stroke_width=2)
+        w = bbox[2] - bbox[0]
+        if w <= max_width:
+            return font
+        current_size -= 2
+    return font
+
+# ==========================================
+#  3. ГЕНЕРАЦИЯ ПРОМПТА В OLLAMA
+# ==========================================
+def generate_image_prompt(affirmation_text):
+    print("🧠 Создаем промпт для чистого природного фона...")
+    flower_types = [
+        "blooming peonies and sakura blossoms", 
+        "wildflower blooming summer field", 
+        "soft pastel roses in morning dew", 
+        "creamy magnolias in gentle light"
+    ]
+    color_palettes = [
+        "pastel pink, cream and gold", 
+        "soft lavender, mint green and warm light", 
+        "warm peach and golden sunlight"
+    ]
+    
+    chosen_flowers = random.choice(flower_types)
+    chosen_colors = random.choice(color_palettes)
+
+    prompt = f"""
+    Affirmation context: "{affirmation_text}"
+    Create a detailed photorealistic image generation prompt.
+    Subject: A breathtaking, dreamy nature landscape with {chosen_flowers}, fluttering colorful butterflies, gentle breeze swaying flowers and grass, golden hour sunlight with soft lens flare.
+    STRICT NEGATIVE INSTRUCTIONS: ABSOLUTELY NO PEOPLE, NO CHILDREN, NO FACES, NO DRUMS, NO INSTRUMENTS, NO BUILDINGS, NO WEIRD OBJECTS. PURE NATURE ONLY.
+    Atmosphere: Soft pastel dreamlike aesthetics, peaceful, serene, relaxing, {chosen_colors}.
+    Format: Vertical 9:16 aspect ratio, cinematic lighting, 8k resolution.
+    Output ONLY raw prompt text in English.
+    """
+    try:
+        response = ollama.chat(model='llama3.2:latest', messages=[{'role': 'user', 'content': prompt}])
+        return response['message']['content'].strip()
+    except Exception:
+        return f"Vertical 9:16 shot of {chosen_flowers}, fluttering butterflies, flowers swaying in gentle breeze, golden hour sunlight, pastel colors {chosen_colors}, 8k resolution, pure nature"
+
+# ==========================================
+#  4. ГЕНЕРАЦИЯ СТАРТОВОЙ КАРТИНКИ (FLUX)
+# ==========================================
+def generate_flux_image(prompt_text, output_path="temp/bg.png"):
+    print("🎨 [1/3] Генерируем стартовую картинку в ComfyUI...")
+    os.makedirs("temp", exist_ok=True)
     
     if not os.path.exists("flux_api.json"):
-        raise FileNotFoundError("❌ Файл flux_api.json не найден!")
+        print("⚠️ flux_api.json не найден, создаем розоватый фон-заглушку...")
+        img = Image.new('RGB', (1080, 1920), color=(255, 240, 245))
+        img.save(output_path)
+        return output_path
 
     with open("flux_api.json", "r", encoding="utf-8") as f:
         workflow = json.load(f)
 
-    seed = random.randint(1, 1125899906842624)
+    random_seed = random.randint(1000000, 9999999999)
+    for node_id, node in workflow.items():
+        if node.get("class_type") in ["CLIPTextEncode", "FluxPromptNode"]:
+            node["inputs"]["text"] = prompt_text
+        if "inputs" in node and "seed" in node["inputs"]:
+            node["inputs"]["seed"] = random_seed
+        if node.get("class_type") in ["EmptyLatentImage", "EmptySD3LatentImage", "EmptyFluxLatentImage"]:
+            node["inputs"]["width"] = 1080
+            node["inputs"]["height"] = 1920
+
+    p = {"prompt": workflow}
+    data = json.dumps(p).encode('utf-8')
+    req = urllib.request.Request(f"http://{COMFY_HOST}/prompt", data=data, headers={'Content-Type': 'application/json'})
     
-    # Модификация seed и промптов в узлах ComfyUI
-    for node_id, node_data in workflow.items():
-        if "inputs" in node_data:
-            if "seed" in node_data["inputs"]:
-                node_data["inputs"]["seed"] = seed
-            if "noise_seed" in node_data["inputs"]:
-                node_data["inputs"]["noise_seed"] = seed
+    try:
+        response = json.loads(urllib.request.urlopen(req).read())
+        prompt_id = response['prompt_id']
+    except urllib.error.HTTPError as e:
+        print(f"❌ Ошибка FLUX 400: {e.read().decode('utf-8')}")
+        raise e
 
-    res = queue_prompt(workflow)
-    if not res or "prompt_id" not in res:
-        raise RuntimeError("Не удалось поставить задачу Flux в очередь ComfyUI.")
+    while True:
+        time.sleep(2)
+        hist_req = urllib.request.Request(f"http://{COMFY_HOST}/history/{prompt_id}")
+        history = json.loads(urllib.request.urlopen(hist_req).read())
+        if prompt_id in history:
+            outputs = history[prompt_id].get('outputs', {})
+            for node_id, node_output in outputs.items():
+                if 'images' in node_output:
+                    img_info = node_output['images'][0]
+                    params = urllib.parse.urlencode({
+                        "filename": img_info['filename'], 
+                        "subfolder": img_info['subfolder'], 
+                        "type": img_info['type']
+                    })
+                    urllib.request.urlretrieve(f"http://{COMFY_HOST}/view?{params}", output_path)
+                    print("✅ Стартовая вертикальная картинка готова!")
+                    return output_path
+            break
+    return output_path
 
-    prompt_id = res["prompt_id"]
-    history = wait_for_completion(prompt_id)
+# ==========================================
+#  5. ЗАГРУЗКА ИЗОБРАЖЕНИЯ В COMFYUI
+# ==========================================
+def upload_image_to_comfy(image_path):
+    url = f"http://{COMFY_HOST}/upload/image"
+    with open(image_path, 'rb') as f:
+        filename = os.path.basename(image_path)
+        boundary = '----WebKitFormBoundary7MA4YWxkTrZu0gW'
+        body = (
+            f'--{boundary}\r\n'
+            f'Content-Disposition: form-data; name="image"; filename="{filename}"\r\n'
+            f'Content-Type: image/png\r\n\r\n'
+        ).encode('utf-8') + f.read() + f'\r\n--{boundary}--\r\n'.encode('utf-8')
 
-    outputs = history.get("outputs", {})
-    for node_id, node_output in outputs.items():
-        if "images" in node_output and len(node_output["images"]) > 0:
-            img_info = node_output["images"][0]
-            save_path = os.path.join(TEMP_DIR, "flux_base.png")
-            download_file_from_comfy(
-                img_info["filename"], 
-                img_info.get("subfolder", ""), 
-                img_info.get("type", "output"), 
-                save_path
-            )
-            return save_path
+        req = urllib.request.Request(url, data=body)
+        req.add_header('Content-Type', f'multipart/form-data; boundary={boundary}')
+        response = json.loads(urllib.request.urlopen(req).read())
+        return response.get('name', filename)
 
-    raise FileNotFoundError("❌ Итоговое изображение Flux не найдено в ответе ComfyUI.")
+# ==========================================
+#  6. КОНВЕРТАЦИЯ WEBP В MP4 (С УСТРАНЕНИЕМ ДИСТОРШНА)
+# ==========================================
+def convert_webp_animation_to_mp4(webp_path, target_mp4_path, fps=16):
+    print("⚙️ Конвертируем полученную анимацию в формат MP4...")
+    im = Image.open(webp_path)
+    
+    frames = []
+    for frame in ImageSequence.Iterator(im):
+        frame_rgb = frame.convert('RGB')
+        w, h = frame_rgb.size
+        # Срезаем по 4 пикселя по краям для устранения левого артефакта кодека ComfyUI
+        if w > 10 and h > 10:
+            frame_rgb = frame_rgb.crop((4, 0, w - 4, h))
+        frames.append(np.array(frame_rgb))
 
-def generate_wan_video(image_path):
-    """Анимация изображения через Wan2.1 Image-to-Video API."""
-    print("🎬 [Шаг 2.2] Анимация кадра через Wan 2.1 I2V...")
+    clip = ImageSequenceClip(frames, fps=fps)
+    clip.write_videofile(target_mp4_path, codec="libx264", audio=False, logger=None)
+    print("✅ Конвертация в MP4 прошла успешно (краевой дисторшн устранен)!")
+    return target_mp4_path
 
+# ==========================================
+#  7. АНИМАЦИЯ WAN2.1
+# ==========================================
+def generate_wan_video(image_path, output_mp4="temp/bg_video.mp4"):
+    print("🎬 [2/3] Анимируем картинку с помощью Wan2.1 (81 кадр ~ 5 сек)...")
+    
     if not os.path.exists("wan_i2v_api.json"):
-        print("⚠️ wan_i2v_api.json не найден. Пропускаем I2V и используем статичное фото.")
-        return None
+        raise FileNotFoundError("Файл wan_i2v_api.json не найден!")
+
+    uploaded_name = upload_image_to_comfy(image_path)
+    print(f"📥 Изображение загружено в ComfyUI под именем: {uploaded_name}")
 
     with open("wan_i2v_api.json", "r", encoding="utf-8") as f:
         workflow = json.load(f)
 
-    seed = random.randint(1, 1125899906842624)
+    random_seed = random.randint(1000000, 9999999999)
+    
+    for node_id, node in workflow.items():
+        if node.get("class_type") in ["LoadImage", "LoadImageMask"]:
+            node["inputs"]["image"] = uploaded_name
+        if node.get("class_type") in ["CLIPTextEncode", "WanTextEncode", "TextToPrompt"]:
+            node["inputs"]["text"] = WAN_MOTION_PROMPT
+        if node.get("class_type") in ["WanImageToVideo", "WanVideoTextToVideo"]:
+            node["inputs"]["length"] = 81
+        if "inputs" in node and "seed" in node["inputs"]:
+            node["inputs"]["seed"] = random_seed
 
-    for node_id, node_data in workflow.items():
-        if "inputs" in node_data:
-            if "seed" in node_data["inputs"]:
-                node_data["inputs"]["seed"] = seed
-            if "image" in node_data["inputs"] and node_data.get("class_type") == "LoadImage":
-                node_data["inputs"]["image"] = os.path.abspath(image_path)
+    p = {"prompt": workflow}
+    data = json.dumps(p).encode('utf-8')
+    req = urllib.request.Request(f"http://{COMFY_HOST}/prompt", data=data, headers={'Content-Type': 'application/json'})
 
-    res = queue_prompt(workflow)
-    if not res or "prompt_id" not in res:
-        print("⚠️ Ошибка запуска Wan I2V. Испольуем статичный кадр.")
-        return None
-
-    prompt_id = res["prompt_id"]
     try:
-        history = wait_for_completion(prompt_id, timeout=900)
-    except Exception as e:
-        print(f"⚠️ Ошибка выполнения Wan I2V ({e}). Переходим на статичный кадр.")
-        return None
+        response = json.loads(urllib.request.urlopen(req).read())
+        prompt_id = response['prompt_id']
+    except urllib.error.HTTPError as e:
+        error_details = e.read().decode('utf-8')
+        print(f"\n❌ ОШИБКА COMFYUI 400!\nДетали: {error_details}\n")
+        raise e
 
-    outputs = history.get("outputs", {})
-    for node_id, node_output in outputs.items():
-        if "gifs" in node_output and len(node_output["gifs"]) > 0:
-            video_info = node_output["gifs"][0]
-            save_path = os.path.join(TEMP_DIR, "wan_animated.mp4")
-            download_file_from_comfy(
-                video_info["filename"], 
-                video_info.get("subfolder", ""), 
-                video_info.get("type", "output"), 
-                save_path
-            )
-            return save_path
-        if "images" in node_output and len(node_output["images"]) > 0:
-            # Для нод, сохраняющих MP4 через SaveAnimatedWEBP / VHS
-            video_info = node_output["images"][0]
-            if video_info["filename"].endswith(".mp4"):
-                save_path = os.path.join(TEMP_DIR, "wan_animated.mp4")
-                download_file_from_comfy(
-                    video_info["filename"], 
-                    video_info.get("subfolder", ""), 
-                    video_info.get("type", "output"), 
-                    save_path
-                )
-                return save_path
-
-    return None
-
-# ==========================================
-#  ОТРИСОВКА ОВЕРЛЕЕВ И ТЕКСТА (PIL)
-# ==========================================
-def get_font(font_name, size):
-    """Безопасная загрузка шрифта."""
-    font_path = os.path.join(FONTS_DIR, font_name)
-    if os.path.exists(font_path):
+    print(f"⏳ Ожидаем рендер видео в ComfyUI (ID: {prompt_id})...")
+    raw_download_path = "temp/raw_comfy_output.webp"
+    
+    while True:
+        time.sleep(4)
         try:
-            return ImageFont.truetype(font_path, size)
+            hist_req = urllib.request.Request(f"http://{COMFY_HOST}/history/{prompt_id}")
+            history = json.loads(urllib.request.urlopen(hist_req).read())
+            if prompt_id in history:
+                outputs = history[prompt_id].get('outputs', {})
+                for node_id, node_output in outputs.items():
+                    key = 'gifs' if 'gifs' in node_output else 'images' if 'images' in node_output else None
+                    if key:
+                        v_info = node_output[key][0]
+                        params = urllib.parse.urlencode({
+                            "filename": v_info['filename'], 
+                            "subfolder": v_info['subfolder'], 
+                            "type": v_info['type']
+                        })
+                        urllib.request.urlretrieve(f"http://{COMFY_HOST}/view?{params}", raw_download_path)
+                        
+                        convert_webp_animation_to_mp4(raw_download_path, output_mp4, fps=16)
+                        return output_mp4
+                break
         except Exception:
             pass
-    try:
-        return ImageFont.truetype(DEFAULT_FONT_NAME, size)
-    except Exception:
-        return ImageFont.load_default()
+    return output_mp4
 
-def wrap_text(text, font, max_width, draw):
-    """Разбиение текста на строки по ширине."""
-    words = text.split()
-    lines = []
-    current_line = []
-
-    for word in words:
-        test_line = ' '.join(current_line + [word])
-        bbox = draw.textbbox((0, 0), test_line, font=font)
-        if (bbox[2] - bbox[0]) <= max_width:
-            current_line.append(word)
-        else:
-            if current_line:
-                lines.append(' '.join(current_line))
-            current_line = [word]
-
-    if current_line:
-        lines.append(' '.join(current_line))
-    return lines
-
-def render_text_overlay(text, width=1080, height=1920):
-    """Создание полупрозрачного оверлея с заголовком и аффирмацией."""
-    print("🖌️ Создание графической плашки с текстом...")
-    img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+# ==========================================
+#  8. ОТРИСОВКА ТЕКСТА И ПОДЛОЖКИ (С ЗАПАСОМ ПОД РУКОПИСНЫЙ ШРИФТ)
+# ==========================================
+def create_overlay_image(text_lines, main_font, header_font, stroke_width=3):
+    img = Image.new('RGBA', (1080, 1920), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
 
-    font_header = get_font("Caveat-Bold.ttf", 75)
-    font_body = get_font("Caveat-Bold.ttf", 65)
+    BG_ALPHA = 50  # Элегантная полупрозрачная плашка
 
-    # 1. Заголовок "Аффирмация дня"
-    bbox_h = draw.textbbox((0, 0), HEADER_TEXT, font=font_header)
-    w_h = bbox_h[2] - bbox_h[0]
-    draw.text(((width - w_h) // 2, 240), HEADER_TEXT, font=font_header, fill=(255, 255, 255, 240))
+    # 1. Заголовок
+    hdr_bbox = draw.textbbox((0, 0), HEADER_TEXT, font=header_font, stroke_width=2)
+    hdr_w = hdr_bbox[2] - hdr_bbox[0]
+    hdr_h = hdr_bbox[3] - hdr_bbox[1]
+    hdr_x = (1080 - hdr_w) // 2
+    hdr_y = 140
 
-    # 2. Форматирование текста
-    max_text_width = width - 180
-    lines = wrap_text(text, font_body, max_text_width, draw)
+    pad_hdr_x = 45
+    pad_hdr_y = 18
+    draw.rounded_rectangle(
+        [hdr_x - pad_hdr_x, hdr_y - pad_hdr_y, hdr_x + hdr_w + pad_hdr_x, hdr_y + hdr_h + pad_hdr_y],
+        radius=20,
+        fill=(0, 0, 0, BG_ALPHA)
+    )
+    draw.text((hdr_x, hdr_y), HEADER_TEXT, font=header_font, fill='#FFF5E1', stroke_fill='#2A1A1F', stroke_width=2)
 
+    if not text_lines:
+        return np.array(img)
+
+    # 2. Основной текст с учетом размашистых завитков PassionsConflict
+    line_widths = []
     line_heights = []
-    for line in lines:
-        b = draw.textbbox((0, 0), line, font=font_body)
-        line_heights.append(b[3] - b[1])
+    line_top_offsets = []
 
-    line_spacing = 22
-    total_text_height = sum(line_heights) + (len(lines) - 1) * line_spacing
-    
-    center_y = height // 2
-    start_y = center_y - (total_text_height // 2)
+    for line in text_lines:
+        bbox = draw.textbbox((0, 0), line, font=main_font, stroke_width=stroke_width)
+        w = bbox[2] - bbox[0]
+        h = bbox[3] - bbox[1]
+        line_widths.append(w)
+        line_heights.append(h)
+        line_top_offsets.append(bbox[1])
 
-    # 3. Рисование размытой подложки (плашки)
-    padding_x = 50
-    padding_y = 45
-    box_rect = [
-        60, 
-        start_y - padding_y, 
-        width - 60, 
-        start_y + total_text_height + padding_y
-    ]
+    line_spacing = 30
+    total_text_height = sum(line_heights) + line_spacing * (len(text_lines) - 1)
+    start_y = (1920 - total_text_height) // 2 + 30
 
-    # Слой тени и затемнения
-    overlay_box = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-    box_draw = ImageDraw.Draw(overlay_box)
-    box_draw.rounded_rectangle(box_rect, radius=30, fill=(0, 0, 0, 150))
-    
-    # Легкое размытие краев плашки
-    overlay_box = overlay_box.filter(ImageFilter.GaussianBlur(3))
-    img = Image.alpha_composite(img, overlay_box)
-    draw = ImageDraw.Draw(img)
+    max_w = max(line_widths) if line_widths else 0
 
-    # 4. Вывод текста аффирмации
+    # Запас подложки под рукописные хвосты букв
+    padding_x = 75  
+    padding_y = 50  
+
+    bg_x1 = max(40, (1080 - max_w) // 2 - padding_x)
+    bg_x2 = min(1040, (1080 + max_w) // 2 + padding_x)
+    bg_y1 = start_y - padding_y
+    bg_y2 = start_y + total_text_height + padding_y
+
+    # Отрисовка плашки
+    draw.rounded_rectangle([bg_x1, bg_y1, bg_x2, bg_y2], radius=35, fill=(0, 0, 0, BG_ALPHA))
+
+    # Выравнивание строк по центру с учетом смещения завитков
     current_y = start_y
-    for i, line in enumerate(lines):
-        b = draw.textbbox((0, 0), line, font=font_body)
-        w_l = b[2] - b[0]
-        x_pos = (width - w_l) // 2
-
-        # Тень текста
-        draw.text((x_pos + 2, current_y + 2), line, font=font_body, fill=(0, 0, 0, 180))
-        # Основной белый текст
-        draw.text((x_pos, current_y), line, font=font_body, fill=(255, 255, 255, 255))
-
+    for i, line in enumerate(text_lines):
+        x = (1080 - line_widths[i]) // 2
+        draw.text((x, current_y - line_top_offsets[i]), line, font=main_font, fill='white', stroke_fill='#1A0F12', stroke_width=stroke_width)
         current_y += line_heights[i] + line_spacing
 
-    overlay_path = os.path.join(TEMP_DIR, "overlay.png")
-    img.save(overlay_path)
-    return overlay_path
+    return np.array(img)
 
 # ==========================================
-#  СБОРКА ЗВУКОВОЙ ДОРОЖКИ (РЕЧЬ + МУЗЫКА)
+#  9. ГЛАВНАЯ СБОРКА И МОНТАЖ SHORTS
 # ==========================================
-def prepare_audio_track(voice_path, target_duration):
-    """Сведение голосового файла с фоновой музыкой."""
-    voice_clip = AudioFileClip(voice_path)
+def assemble_final_shorts():
+    print("🚀 Старт полной сборки Shorts...")
 
-    music_files = glob.glob(os.path.join(MUSIC_DIR, "*.mp3")) + glob.glob(os.path.join(MUSIC_DIR, "*.wav"))
-    
-    if not music_files:
-        print("🎵 Фоновая музыка в assets/music/ не найдена. Используем только голос.")
-        return voice_clip, target_duration
+    if not os.path.exists("temp/metadata.json") or not os.path.exists("temp/voice.mp3"):
+        print("❌ Ошибка: Сначала запустите 01_get_and_process_affirmation.py!")
+        return
 
-    selected_music = random.choice(music_files)
-    print(f"🎵 Подключаем фоновую музыку: {os.path.basename(selected_music)}")
+    with open("temp/metadata.json", "r", encoding="utf-8") as f:
+        meta = json.load(f)
 
-    bg_music = AudioFileClip(selected_music)
-    
-    # Зацикливание или обрезка музыки
-    if bg_music.duration < target_duration:
-        loops_count = int(target_duration // bg_music.duration) + 1
-        bg_music = afx.audio_loop(bg_music, nloops=loops_count)
+    text = meta["affirmation"]
+    voice_audio = AudioFileClip("temp/voice.mp3")
+    total_duration = max(voice_audio.duration + 1.2, 8.0)
 
-    bg_music = bg_music.subclip(0, target_duration)
-    # Уменьшаем громкость фоновой музыки до 15%
-    bg_music = bg_music.volumex(0.15)
-    
-    # Плавное затухание в конце
-    bg_music = afx.audio_fadeout(bg_music, 1.5)
+    # 1. Генерация картинки (FLUX)
+    img_prompt = generate_image_prompt(text)
+    bg_image_path = generate_flux_image(img_prompt)
 
-    final_audio = CompositeAudioClip([voice_clip, bg_music])
-    return final_audio, target_duration
+    # 2. Анимация Wan2.1
+    bg_video_path = generate_wan_video(bg_image_path)
 
-# ==========================================
-#  ОСНОВНОЙ МОНТАЖ (MOVIEPY)
-# ==========================================
-def assemble_final_video():
-    """Финальный монтаж видео ряда, текста и звука."""
-    meta_path = os.path.join(TEMP_DIR, "metadata.json")
-    if not os.path.exists(meta_path):
-        raise FileNotFoundError("❌ Файл temp/metadata.json не найден. Запустите сначала 01_get_and_process_affirmation.py!")
+    # 3. Подгонка видео
+    raw_video = VideoFileClip(bg_video_path).resized((1080, 1920))
+    slow_video = raw_video.with_effects([vfx.MultiplySpeed(0.5)])
 
-    with open(meta_path, "r", encoding="utf-8") as f:
-        metadata = json.load(f)
-
-    affirmation_text = metadata.get("affirmation", "")
-    voice_path = os.path.join(TEMP_DIR, "voice.mp3")
-
-    if not os.path.exists(voice_path):
-        raise FileNotFoundError(f"❌ Голосовой файл {voice_path} не найден.")
-
-    voice_clip = AudioFileClip(voice_path)
-    total_duration = voice_clip.duration + 1.5  # Небольшая пауза в конце
-
-    # 1. Получение фонового изображения
-    bg_image_path = os.path.join(TEMP_DIR, "flux_base.png")
-    if not os.path.exists(bg_image_path):
-        bg_image_path = generate_flux_image(affirmation_text)
-
-    # 2. Попытка генерации видео через Wan I2V
-    animated_video_path = os.path.join(TEMP_DIR, "wan_animated.mp4")
-    if not os.path.exists(animated_video_path):
-        animated_video_path = generate_wan_video(bg_image_path)
-
-    # 3. Подготовка фонового клипа
-    if animated_video_path and os.path.exists(animated_video_path):
-        print("🎬 Используем анимированный видеоряд Wan I2V...")
-        base_video = VideoFileClip(animated_video_path)
-        if base_video.duration < total_duration:
-            loops = int(total_duration // base_video.duration) + 1
-            base_video = base_video.loop(n=loops)
-        bg_clip = base_video.subclip(0, total_duration).resize((1080, 1920))
+    if slow_video.duration >= total_duration:
+        video_clip = slow_video.subclipped(0, total_duration)
     else:
-        print("🖼️ Используем статичный фоновый кадр Flux...")
-        bg_clip = ImageClip(bg_image_path).set_duration(total_duration).resize((1080, 1920))
+        video_clip = slow_video.with_effects([vfx.Loop(duration=total_duration)])
 
-    # 4. Создание текстового слоя
-    overlay_path = render_text_overlay(affirmation_text)
-    txt_clip = ImageClip(overlay_path).set_duration(total_duration)
-
-    # 5. Сведение звука
-    final_audio, _ = prepare_audio_track(voice_path, total_duration)
-
-    # 6. Финальное композиционирование
-    video = CompositeVideoClip([bg_clip, txt_clip])
-    video = video.set_audio(final_audio)
-
-    timestamp = int(time.time())
-    output_filename = f"shorts_{timestamp}.mp4"
-    output_path = os.path.join(OUTPUT_DIR, output_filename)
-
-    print(f"⚙️ Рендеринг итогового файлового видео в {output_path}...")
-    video.write_videofile(
-        output_path,
-        fps=30,
-        codec="libx264",
-        audio_codec="aac",
-        threads=4,
-        logger=None
-    )
-
-    print(f"🎉 [2/3] Рендеринг успешно завершен: {output_path}\n")
-
-def main():
-    print("🚀 [2/3] Старт процесса генерации и визуального рендеринга...")
-    if not check_comfyui_connection():
-        print(f"⚠️ Внимание: Сервер ComfyUI ({COMFYUI_SERVER}) недоступен!")
-        print("Убедитесь, что ComfyUI запущен, прежде чем продолжить.")
+    # 4. Фоновая музыка (громкость установлена на 35%)
+    music_dir = "assets/background_music"
+    music_files = [os.path.join(music_dir, f) for f in os.listdir(music_dir) if f.endswith('.mp3')] if os.path.exists(music_dir) else []
     
-    assemble_final_video()
+    audio_tracks = [voice_audio]
+    if music_files:
+        chosen_music = random.choice(music_files)
+        print(f"🎵 Подключаем фоновую музыку: {os.path.basename(chosen_music)} (громкость {int(BG_MUSIC_VOLUME*100)}%)")
+        bg_music = AudioFileClip(chosen_music).with_effects([vfx.Loop(duration=total_duration)]).with_volume_scaled(BG_MUSIC_VOLUME)
+        audio_tracks.append(bg_music)
 
+    video_clip = video_clip.with_audio(CompositeAudioClip(audio_tracks))
+
+    # 5. Загрузка шрифта PassionsConflict и авто-подгонка под ширину 760px
+    font_path = get_passions_font_path()
+    main_font, lines = get_fitted_font_and_lines(text, font_path, max_width=760, max_font_size=90)
+    header_font = get_header_font(font_path, HEADER_TEXT, max_width=760, initial_size=70)
+
+    # 6. Синхронизация текста с голосом
+    text_clips = []
+    accumulated_lines = []
+    current_time = 0.0
+    speech_dur = voice_audio.duration
+    total_chars = sum(len(l) for l in lines)
+
+    for idx, line in enumerate(lines):
+        accumulated_lines.append(line)
+        duration = (len(line) / total_chars) * speech_dur
+        if idx == len(lines) - 1:
+            duration = total_duration - current_time
+
+        img_arr = create_overlay_image(accumulated_lines, main_font, header_font)
+        t_clip = ImageClip(img_arr).with_start(current_time).with_duration(duration)
+        text_clips.append(t_clip)
+        current_time += duration
+
+    # 7. Финальный рендер
+    final_video = CompositeVideoClip([video_clip] + text_clips)
+    
+    os.makedirs("output", exist_ok=True)
+    filename = f"shorts_{int(time.time())}.mp4"
+    out_path = os.path.join("output", filename)
+    
+    final_video.write_videofile(out_path, fps=24, codec="libx264", audio_codec="aac", preset="fast")
+    print(f"\n🎉 ПОЛНЫЙ ЦИКЛ ЗАВЕРШЕН! Видео сохранено в: {out_path}")
+
+    # 8. Копия в C:\Affirmations
+    try:
+        os.makedirs(EXTERNAL_SAVE_DIR, exist_ok=True)
+        external_path = os.path.join(EXTERNAL_SAVE_DIR, filename)
+        shutil.copy(out_path, external_path)
+        print(f"📁 Копия видео сохранена в: {external_path}")
+    except Exception as e:
+        print(f"⚠️ Не удалось скопировать файл в {EXTERNAL_SAVE_DIR}: {e}")
+
+# ==========================================
+#  ТОЧКА ВХОДА ДЛЯ ЗАПУСКА
+# ==========================================
 if __name__ == "__main__":
-    main()
+    assemble_final_shorts()

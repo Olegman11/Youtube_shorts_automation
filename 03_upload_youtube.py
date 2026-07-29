@@ -1,165 +1,159 @@
 import os
-import sys
+import glob
 import json
 import time
 import shutil
-import socket
+from google.oauth2.credentials import Credentials
+from google_auth_oauthlib.flow import InstalledAppFlow
+from google.auth.transport.requests import Request
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
-from googleapiclient.errors import HttpError
-from google_auth_oauthlib.flow import InstalledAppFlow
-from google.oauth2.credentials import Credentials
-from google.auth.transport.requests import Request
 
 # ==========================================
-#  НАСТРОЙКИ И КОНСТАНТЫ
+#  НАСТРОЙКИ И ПУТИ
 # ==========================================
-SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
-CLIENT_SECRET_FILE = "client_secret.json"
+PRIMARY_DIR = r"C:\Affirmations"
+FALLBACK_DIR = "output"
+ARCHIVE_DIR = os.path.join(PRIMARY_DIR, "published")
+
+CLIENT_SECRETS_FILE = "client_secret.json"
 TOKEN_FILE = "token.json"
+SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
 
-OUTPUT_DIR = "output"
-PUBLISHED_DIR = "published"
-TEMP_DIR = "temp"
-
-os.makedirs(PUBLISHED_DIR, exist_ok=True)
+# Расширенный список тегов для алгоритмов YouTube
+YOUTUBE_TAGS = [
+    "shorts", "аффирмации", "аффирмация дня", "инесса", "медитация", 
+    "мантра", "сила мысли", "позитивное мышление", "саморазвитие", 
+    "осознанность", "счастье", "богатство", "любовь", "вселенная", 
+    "вдохновение", "психология", "благополучие", "affirmations", "meditation"
+]
 
 # ==========================================
-#  АВТОРИЗАЦИЯ YOUTUBE API (OAUTH2)
+#  1. НАДЁЖНЫЙ ПОИСК САМОГО СВЕЖЕГО ВИДЕО
 # ==========================================
-def get_authenticated_service():
-    """Получение авторизованного клиента YouTube API."""
+def get_latest_video():
+    """Ищет самое свежее видео в C:\\Affirmations или в папке output."""
+    files = []
+    
+    if os.path.exists(PRIMARY_DIR):
+        files.extend([f for f in glob.glob(os.path.join(PRIMARY_DIR, "*.mp4")) if os.path.isfile(f)])
+        
+    if not files and os.path.exists(FALLBACK_DIR):
+        files.extend([f for f in glob.glob(os.path.join(FALLBACK_DIR, "*.mp4")) if os.path.isfile(f)])
+
+    if not files:
+        return None
+
+    return max(files, key=os.path.getmtime)
+
+# ==========================================
+#  2. АВТОРИЗАЦИЯ YOUTUBE API
+# ==========================================
+def get_youtube_service():
     creds = None
     if os.path.exists(TOKEN_FILE):
-        try:
-            creds = Credentials.from_authorized_user_file(TOKEN_FILE, SCOPES)
-        except Exception as e:
-            print(f"⚠️ Ошибка чтения token.json: {e}")
+        creds = Credentials.from_authorized_user_file(TOKEN_FILE, SCOPES)
 
     if not creds or not creds.valid:
         if creds and creds.expired and creds.refresh_token:
-            print("🔄 Обновление токена доступа Google...")
-            try:
-                creds.refresh(Request())
-            except Exception:
-                print("⚠️ Не удалось обновить токен. Запуск авторизации через браузер...")
-                flow = InstalledAppFlow.from_client_secrets_file(CLIENT_SECRET_FILE, SCOPES)
-                creds = flow.run_local_server(port=0)
+            creds.refresh(Request())
         else:
-            if not os.path.exists(CLIENT_SECRET_FILE):
-                raise FileNotFoundError(
-                    f"❌ Файл {CLIENT_SECRET_FILE} не найден!\n"
-                    "Загрузите client_secret.json из Google Cloud Console."
-                )
-            print("🔑 Авторизация в приложении YouTube...")
-            flow = InstalledAppFlow.from_client_secrets_file(CLIENT_SECRET_FILE, SCOPES)
+            if not os.path.exists(CLIENT_SECRETS_FILE):
+                raise FileNotFoundError(f"❌ Не найден файл {CLIENT_SECRETS_FILE}! Положите его рядом со скриптом.")
+            flow = InstalledAppFlow.from_client_secrets_file(CLIENT_SECRETS_FILE, SCOPES)
             creds = flow.run_local_server(port=0)
 
-        with open(TOKEN_FILE, "w", encoding="utf-8") as token:
+        with open(TOKEN_FILE, "w") as token:
             token.write(creds.to_json())
 
     return build("youtube", "v3", credentials=creds)
 
 # ==========================================
-#  ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
+#  3. ПУБЛИКАЦИЯ
 # ==========================================
-def load_metadata():
-    """Загрузка метаданных текущей аффирмации."""
-    meta_path = os.path.join(TEMP_DIR, "metadata.json")
-    if os.path.exists(meta_path):
+def upload_to_youtube(video_path):
+    print(f"🚀 Подготовка к публикации на YouTube файла: {os.path.basename(video_path)}")
+    youtube = get_youtube_service()
+
+    # Достаем текст аффирмации
+    affirmation_text = ""
+    if os.path.exists("temp/metadata.json"):
         try:
-            with open(meta_path, "r", encoding="utf-8") as f:
-                return json.load(f)
+            with open("temp/metadata.json", "r", encoding="utf-8") as f:
+                meta = json.load(f)
+                affirmation_text = meta.get("affirmation", "")
         except Exception:
             pass
-    return {}
 
-def find_latest_video():
-    """Поиск не опубликованного MP4 файла в папке output/."""
-    if not os.path.exists(OUTPUT_DIR):
-        return None
-    files = [os.path.join(OUTPUT_DIR, f) for f in os.listdir(OUTPUT_DIR) if f.endswith(".mp4")]
-    if not files:
-        return None
-    files.sort(key=lambda x: os.path.getmtime(x), reverse=True)
-    return files[0]
-
-# ==========================================
-#  ПРОЦЕСС ЗАГРУЗКИ И ПУБЛИКАЦИИ
-# ==========================================
-def upload_video_to_youtube():
-    print("🚀 [3/3] Старт процесса публикации на YouTube Shorts...")
-
-    video_path = find_latest_video()
-    if not video_path:
-        print("⚠️ Видеофайлы для выгрузки в папке output/ не найдены.")
-        return
-
-    video_filename = os.path.basename(video_path)
-    print(f"📹 Выбран файл для публикации: {video_filename}")
-
-    metadata = load_metadata()
-    affirmation_text = metadata.get("affirmation", "Ежедневная аффирмация для гармонии и успеха")
-
-    # Формирование заголовка и тегов
-    title = "Аффирмация дня ✨ #shorts #аффирмации"
-    description = (
-        f"{affirmation_text}\n\n"
-        "Слушайте эту аффирмацию каждый день, чтобы настроиться на успех, гармонию и внутренний покой.\n\n"
-        "#аффирмации #shorts #накаждыйдень #гармония #психология #позитивныйнастрой #успех"
+    title = "Аффирмация дня от Инессы ✨ #shorts #аффирмации"
+    
+    # Формируем расширенное описание с призывом и хэштегами
+    call_to_action = (
+        "\n\n💞💞💞\n\n"
+        "Повторяй эту аффирмацию как можно чаще в течение одного месяца и увидишь результат😊💕\n\n"
+        "#аффирмации #медитация #мантра #богатство #радость #жизнь #вселенная "
+        "#любовь #психология #счастье #силамысли #позитивноемышление #цитаты "
+        "#благополучие #саморазвитие #осознанность #affirmations #meditation #inspiration #намерение #mantra"
     )
-    tags = ["аффирмации", "shorts", "аффирмация дня", "психология", "саморазвитие", "гармония", "медитация"]
 
-    try:
-        youtube = get_authenticated_service()
-    except Exception as e:
-        print(f"❌ Ошибка авторизации YouTube API: {e}")
-        return
+    if affirmation_text:
+        description = f"{affirmation_text}{call_to_action}"
+    else:
+        description = f"Аффирмация дня от Инессы. Наполните свой день гармонией и светом! ✨{call_to_action}"
 
     body = {
         "snippet": {
             "title": title[:100],
             "description": description,
-            "tags": tags,
-            "categoryId": "22"  # Категория: People & Blogs
+            "tags": YOUTUBE_TAGS,
+            "categoryId": "22"  # People & Blogs
         },
         "status": {
             "privacyStatus": "public",
-            "selfDeclaredMadeForKids": False
+            "selfMade": True
         }
     }
 
-    # Загрузка чанками по 4 МБ для стабильности соединения
-    media = MediaFileUpload(video_path, chunksize=4 * 1024 * 1024, resumable=True, mimetype="video/mp4")
+    media = MediaFileUpload(video_path, chunksize=-1, resumable=True, mimetype="video/mp4")
     request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
 
-    print(f"📤 Отправка файла {video_filename} на сервера YouTube...")
     response = None
-    retry_count = 0
-    max_retries = 5
-
     while response is None:
-        try:
-            status, response = request.next_chunk()
-            if status:
-                print(f"⏳ Прогресс загрузки: {int(status.progress() * 100)}%")
-        except (HttpError, socket.error, Exception) as error:
-            retry_count += 1
-            if retry_count > max_retries:
-                print(f"❌ Критическая ошибка сети после {max_retries} попыток: {error}")
-                return
-            print(f"⚠️ Ошибка сети ({error}). Повторная попытка {retry_count}/{max_retries} через 5 секунд...")
-            time.sleep(5)
+        status, response = request.next_chunk()
+        if status:
+            print(f"⏳ Прогресс загрузки: {int(status.progress() * 100)}%")
 
     video_id = response.get("id")
-    print(f"\n🎉 Видео успешно опубликовано!")
-    print(f"🔗 Ссылка на YouTube Shorts: https://youtube.com/shorts/{video_id}")
+    print(f"✅ Видео успешно опубликовано! Ссылка: https://youtube.com/shorts/{video_id}")
+    return video_id
 
-    # Перемещение видео в архив
-    archived_filename = f"published_{int(time.time())}_{video_filename}"
-    archived_path = os.path.join(PUBLISHED_DIR, archived_filename)
-    shutil.move(video_path, archived_path)
-    print(f"📦 Файл перемещен в архив: {archived_path}\n")
+# ==========================================
+#  4. АРХИВАЦИЯ ПОСЛЕ ПУБЛИКАЦИИ
+# ==========================================
+def archive_published_video(video_path):
+    os.makedirs(ARCHIVE_DIR, exist_ok=True)
+    filename = os.path.basename(video_path)
+    dest_path = os.path.join(ARCHIVE_DIR, filename)
+    
+    shutil.move(video_path, dest_path)
+    print(f"📦 Опубликованный файл убран в архив: {dest_path}")
+
+# ==========================================
+#  ТОЧКА ВХОДА
+# ==========================================
+def main():
+    latest_video = get_latest_video()
+
+    if not latest_video:
+        print("❌ Ошибка: Не найдено ни одного .mp4 файла для публикации!")
+        return
+
+    try:
+        upload_to_youtube(latest_video)
+        archive_published_video(latest_video)
+        print("🎉 [3/3] Загрузка на YouTube завершена!")
+    except Exception as e:
+        print(f"❌ Ошибка во время загрузки на YouTube: {e}")
 
 if __name__ == "__main__":
-    upload_video_to_youtube()
+    main()
