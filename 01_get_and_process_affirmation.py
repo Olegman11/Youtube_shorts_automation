@@ -6,13 +6,14 @@ import asyncio
 import edge_tts
 
 # ==========================================
-#  НАСТРОЙКИ
+#  НАСТРОЙКИ И ПУТИ
 # ==========================================
-VOICE_NAME = "ru-RU-SvetlanaNeural"  # Голос для озвучки (Инесса)
+VOICE_NAME = "ru-RU-SvetlanaNeural"  # Голос для озвучки
 TEMP_DIR = "temp"
+USED_FILE = "used_affirmations.txt"
 
 # ==========================================
-#  БАЗА ИЗ 100 ОБОДРЯЮЩИХ АФФИРМАЦИЙ
+#  БАЗА АФФИРМАЦИЙ (100 ШТУК)
 # ==========================================
 AFFIRMATIONS_DATABASE = [
     "Я принимаю себя и наполняю свой день миром и гармонией.",
@@ -117,54 +118,67 @@ AFFIRMATIONS_DATABASE = [
     "Я выбираю изобилие, радость и успех в каждом своем дне."
 ]
 
-# ==========================================
-#  1. ОЧИСТКА ВРЕМЕННОЙ ПАПКИ
-# ==========================================
 def clear_temp_folder():
-    """Полностью очищает папку temp, исключая старые хвосты."""
+    """Полностью очищает временную папку temp/."""
     if os.path.exists(TEMP_DIR):
         shutil.rmtree(TEMP_DIR)
     os.makedirs(TEMP_DIR, exist_ok=True)
-    print("🧹 Временная папка temp/ очищена.")
+    print("🧹 Папка temp/ очищена.")
 
-# ==========================================
-#  2. ВЫБОР АФФИРМАЦИИ ИЗ БАЗЫ
-# ==========================================
-def get_random_affirmation():
-    """Случайно выбирает одну аффирмацию из базы."""
-    selected = random.choice(AFFIRMATIONS_DATABASE)
-    print(f"✨ Выбрана аффирмация из базы (всего доступно {len(AFFIRMATIONS_DATABASE)}): «{selected}»")
+def get_used_affirmations():
+    """Считывает список ранее использованных аффирмаций."""
+    if not os.path.exists(USED_FILE):
+        return set()
+    with open(USED_FILE, "r", encoding="utf-8") as f:
+        return set(line.strip() for line in f if line.strip())
+
+def save_used_affirmation(text):
+    """Добавляет выбранную аффирмацию в список использованных."""
+    with open(USED_FILE, "a", encoding="utf-8") as f:
+        f.write(text + "\n")
+
+def select_unique_affirmation():
+    """Выбирает случайную аффирмацию, исключая уже опубликованные."""
+    used = get_used_affirmations()
+    available = [a for a in AFFIRMATIONS_DATABASE if a not in used]
+
+    # Если все аффирмации из базы использованы — сбрасываем счетчик
+    if not available:
+        print("🔄 Все 100 аффирмаций были использованы. Сбрасываем список использованных!")
+        if os.path.exists(USED_FILE):
+            os.remove(USED_FILE)
+        available = AFFIRMATIONS_DATABASE.copy()
+
+    selected = random.choice(available)
+    save_used_affirmation(selected)
+    print(f"✨ Выбрана аффирмация ({len(used) + 1}/{len(AFFIRMATIONS_DATABASE)}): «{selected}»")
     return selected
 
-# ==========================================
-#  3. ОЗВУЧКА С ПОМОЩЬЮ EDGE-TTS
-# ==========================================
-async def generate_voice(text, output_audio_path="temp/voice.mp3"):
-    print(f"🎙️ Озвучиваем аффирмацию голосом {VOICE_NAME}...")
+async def generate_voice(text, output_audio_path=os.path.join(TEMP_DIR, "voice.mp3")):
+    """Генерирует голосовой mp3-файл через Edge-TTS."""
+    print(f"🎙️ Озвучивание аффирмации (Голос: {VOICE_NAME})...")
     communicate = edge_tts.Communicate(text, VOICE_NAME, rate="+0%", pitch="+0Hz")
     await communicate.save(output_audio_path)
-    print("✅ Голосовой файл сохранен!")
+    print("✅ Голосовой файл сохранен в temp/voice.mp3")
 
-# ==========================================
-#  ТОЧКА ВХОДА
-# ==========================================
 def main():
-    print("🚀 [1/3] Старт шага 1 (База из 100 аффирмаций + Озвучка)...")
+    print("🚀 [1/3] Старт первого этапа (Выбор текста + TTS)...")
     clear_temp_folder()
 
-    # 1. Выбираем чистый, идеальный текст
-    affirmation_text = get_random_affirmation()
+    affirmation_text = select_unique_affirmation()
 
-    # 2. Записываем в metadata.json
+    # Сохранение метаданных для 02_render_video.py и 03_upload_youtube.py
     metadata = {
         "affirmation": affirmation_text
     }
-    with open("temp/metadata.json", "w", encoding="utf-8") as f:
+    meta_path = os.path.join(TEMP_DIR, "metadata.json")
+    with open(meta_path, "w", encoding="utf-8") as f:
         json.dump(metadata, f, ensure_ascii=False, indent=4)
+    print(f"📝 Метаданные записаны в {meta_path}")
 
-    # 3. Генерируем аудио
+    # Синтез речи
     asyncio.run(generate_voice(affirmation_text))
-    print("🎉 [1/3] Шаг 1 успешно выполнен!\n")
+    print("🎉 [1/3] Первый этап успешно завершен!\n")
 
 if __name__ == "__main__":
     main()
